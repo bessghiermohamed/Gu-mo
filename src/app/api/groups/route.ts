@@ -4,8 +4,53 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getCurrentUser } from "@/lib/auth/service";
 import { canCreateGroups } from "@/lib/auth/permissions";
 import { fetchStudyGroups } from "@/lib/data-layer";
+import { loadScopeContext } from "@/lib/auth/scope";
+import { canWriteGroup } from "@/lib/auth/group-scope";
 
 const isVercel = !!process.env.NEXT_PUBLIC_SUPABASE_URL;
+
+const OUT_OF_SCOPE = "هذه المجموعة خارج نطاق صلاحياتك";
+
+const isId = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
+
+/**
+ * Server-side lookup of the year (and track) named by a create request, so a
+ * forged body cannot pair an allowed specialty/track with a foreign year.
+ * Returns the group's effective track, or null if the ids don't belong together.
+ */
+async function resolveNewGroupPlacement(
+  specialtyId: number,
+  academicYearId: number,
+  trackId: number | null
+): Promise<{ trackId: number | null } | null> {
+  let year: { specialtyId: number; trackId: number | null } | null = null;
+  let trackSpecialtyId: number | null = null;
+  if (isVercel) {
+    const supabase = await createSupabaseServerClient();
+    const { data } = await supabase
+      .from("academic_years").select("specialty_id, track_id").eq("id", academicYearId).maybeSingle();
+    if (data) {
+      year = { specialtyId: Number(data.specialty_id), trackId: data.track_id != null ? Number(data.track_id) : null };
+    }
+    if (trackId != null) {
+      const { data: track } = await supabase
+        .from("academic_tracks").select("specialty_id").eq("id", trackId).maybeSingle();
+      trackSpecialtyId = track ? Number(track.specialty_id) : null;
+    }
+  } else {
+    year = await db.academicYear.findUnique({
+      where: { id: academicYearId }, select: { specialtyId: true, trackId: true },
+    });
+    if (trackId != null) {
+      const track = await db.academicTrack.findUnique({ where: { id: trackId }, select: { specialtyId: true } });
+      trackSpecialtyId = track?.specialtyId ?? null;
+    }
+  }
+  if (!year || year.specialtyId !== specialtyId) return null;
+  if (trackId != null && trackSpecialtyId !== specialtyId) return null;
+  if (trackId != null && year.trackId != null && trackId !== year.trackId) return null;
+  return { trackId: trackId ?? year.trackId };
+}
 
 export async function GET(req: NextRequest) {
   // fix أ.3/أ.4 (round 3): this endpoint used to trust the client's
@@ -60,9 +105,26 @@ export async function POST(req: NextRequest) {
   }
   try {
     const body = await req.json();
-    const { specialtyId, academicYearId, trackId, groupName, description } = body;
+    let { specialtyId, academicYearId, trackId } = body;
+    const { groupName, description } = body;
     if (!specialtyId || !academicYearId || !groupName?.trim()) {
       return NextResponse.json({ error: "specialtyId, academicYearId, groupName مطلوبة" }, { status: 400 });
+    }
+    if (user.role !== "OWNER") {
+      // validate and write the SAME normalized values
+      specialtyId = Number(specialtyId);
+      academicYearId = Number(academicYearId);
+      trackId = trackId == null ? null : Number(trackId);
+      if (!isId(specialtyId) || !isId(academicYearId) || (trackId !== null && !isId(trackId))) {
+        return NextResponse.json({ error: "معرّفات غير صالحة" }, { status: 400 });
+      }
+      const placement = await resolveNewGroupPlacement(specialtyId, academicYearId, trackId);
+      const allowed = placement != null && canWriteGroup(
+        user, "create",
+        { id: null, specialtyId, academicYearId, trackId: placement.trackId },
+        await loadScopeContext()
+      );
+      if (!allowed) return NextResponse.json({ error: OUT_OF_SCOPE }, { status: 403 });
     }
     if (isVercel) {
       const supabase = await createSupabaseServerClient();
@@ -103,13 +165,18 @@ export async function PATCH(req: NextRequest) {
       const supabase = await createSupabaseServerClient();
       const { data: group } = await supabase
         .from("study_groups")
-        .select("id, specialty_id, group_name, description")
+        .select("id, specialty_id, academic_year_id, track_id, group_name, description")
         .eq("id", Number(id))
         .maybeSingle();
       if (!group) return NextResponse.json({ error: "المجموعة غير موجودة" }, { status: 404 });
-      // round 5: scope check — non-OWNER may only edit their own specialty's groups
-      if (user.role !== "OWNER" && Number(group.specialty_id) !== user.assignedSpecialtyId) {
-        return NextResponse.json({ error: "هذه المجموعة خارج نطاق تخصصك" }, { status: 403 });
+      // scope check against the STORED row (request only supplies the id)
+      if (user.role !== "OWNER" && !canWriteGroup(user, "update", {
+        id: Number(group.id),
+        specialtyId: Number(group.specialty_id),
+        academicYearId: Number(group.academic_year_id),
+        trackId: group.track_id != null ? Number(group.track_id) : null,
+      }, await loadScopeContext())) {
+        return NextResponse.json({ error: OUT_OF_SCOPE }, { status: 403 });
       }
       // duplicate guard (same specialty + same name, excluding this row)
       if (name && name !== group.group_name) {
@@ -140,8 +207,8 @@ export async function PATCH(req: NextRequest) {
     }
     const group = await db.studyGroup.findUnique({ where: { id: Number(id) } });
     if (!group) return NextResponse.json({ error: "المجموعة غير موجودة" }, { status: 404 });
-    if (user.role !== "OWNER" && group.specialtyId !== user.assignedSpecialtyId) {
-      return NextResponse.json({ error: "هذه المجموعة خارج نطاق تخصصك" }, { status: 403 });
+    if (user.role !== "OWNER" && !canWriteGroup(user, "update", group, await loadScopeContext())) {
+      return NextResponse.json({ error: OUT_OF_SCOPE }, { status: 403 });
     }
     if (name && name !== group.groupName) {
       const dup = await db.studyGroup.findFirst({
@@ -172,11 +239,15 @@ export async function DELETE(req: NextRequest) {
   try {
     if (isVercel) {
       const supabase = await createSupabaseServerClient();
-      // round 5: scope check — non-OWNER may only delete their own specialty's groups
-      const { data: grp } = await supabase.from("study_groups").select("specialty_id").eq("id", parseInt(id)).maybeSingle();
+      const { data: grp } = await supabase.from("study_groups").select("id, specialty_id, academic_year_id, track_id").eq("id", parseInt(id)).maybeSingle();
       if (!grp) return NextResponse.json({ error: "المجموعة غير موجودة" }, { status: 404 });
-      if (user.role !== "OWNER" && Number(grp.specialty_id) !== user.assignedSpecialtyId) {
-        return NextResponse.json({ error: "هذه المجموعة خارج نطاق تخصصك" }, { status: 403 });
+      if (user.role !== "OWNER" && !canWriteGroup(user, "delete", {
+        id: Number(grp.id),
+        specialtyId: Number(grp.specialty_id),
+        academicYearId: Number(grp.academic_year_id),
+        trackId: grp.track_id != null ? Number(grp.track_id) : null,
+      }, await loadScopeContext())) {
+        return NextResponse.json({ error: OUT_OF_SCOPE }, { status: 403 });
       }
       const { data: cohortsInGroup } = await supabase.from("cohort_groups").select("id").eq("group_id", parseInt(id));
       if (cohortsInGroup && cohortsInGroup.length > 0) {
@@ -189,10 +260,10 @@ export async function DELETE(req: NextRequest) {
     } else {
       // round 5: local branch parity — it previously skipped the cohort guard
       // AND the scope check that the Supabase branch had.
-      const grp = await db.studyGroup.findUnique({ where: { id: parseInt(id) }, select: { specialtyId: true } } as never);
+      const grp = await db.studyGroup.findUnique({ where: { id: parseInt(id) }, select: { id: true, specialtyId: true, academicYearId: true, trackId: true } });
       if (!grp) return NextResponse.json({ error: "المجموعة غير موجودة" }, { status: 404 });
-      if (user.role !== "OWNER" && grp.specialtyId !== user.assignedSpecialtyId) {
-        return NextResponse.json({ error: "هذه المجموعة خارج نطاق تخصصك" }, { status: 403 });
+      if (user.role !== "OWNER" && !canWriteGroup(user, "delete", grp, await loadScopeContext())) {
+        return NextResponse.json({ error: OUT_OF_SCOPE }, { status: 403 });
       }
       const inside = await db.cohortGroup.count({ where: { groupId: parseInt(id) } } as never);
       if (inside > 0) {
